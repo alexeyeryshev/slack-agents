@@ -6,6 +6,7 @@ from structlog.typing import FilteringBoundLogger
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.fastapi.async_handler import AsyncSlackRequestHandler
 from fastapi import APIRouter, Request
+from mistralai import models
 
 from .settings import settings
 from .agent import agent
@@ -25,10 +26,21 @@ async def handle_app_mention(
     slack_event = cast(Mapping[str, object], body.get("event", {}))
     thread_ts: str | None = cast(str | None, slack_event.get("thread_ts") or slack_event.get("ts"))
     text: str = cast(str, slack_event.get("text", ""))
-    logger.info("app_mention received", thread_ts=thread_ts, text_len=len(text))
+    channel: str | None = cast(str | None, slack_event.get("channel"))
+    logger.info("app_mention received", thread_ts=thread_ts, text_len=len(text), channel=channel)
     parts = text.split(" ", 1)
     user_text: str = parts[1] if len(parts) > 1 else ""
-    reply_text: str = await agent.reply(user_text)
+
+    # For first-time mentions in threads, collect thread history
+    dialog: list[models.MessagesTypedDict] | None = None
+    if thread_ts and channel and thread_ts not in active_threads:
+        logger.info(
+            "first mention in thread, collecting history", thread_ts=thread_ts, channel=channel
+        )
+        dialog = await _collect_thread_messages(thread_ts, channel)
+        logger.info("collected thread history", thread_ts=thread_ts, history_length=len(dialog))
+
+    reply_text: str = await agent.reply(user_text, thread_ts, dialog)
     await say(text=reply_text or "", thread_ts=thread_ts)
     if thread_ts:
         active_threads.add(thread_ts)
@@ -63,11 +75,8 @@ async def handle_thread_message(
         return
     dialog = await _collect_thread_messages(thread_ts, channel)
     logger.info("collected thread messages", thread_ts=thread_ts, dialog=dialog)
-    reply_text: str = await agent.reply_with_history(dialog)
+    reply_text: str = await agent.reply_with_history(dialog, thread_ts)
     await say(text=reply_text or "", thread_ts=thread_ts)
-
-
-from mistralai import models
 
 
 async def _collect_thread_messages(thread_ts: str, channel: str) -> list[models.MessagesTypedDict]:
