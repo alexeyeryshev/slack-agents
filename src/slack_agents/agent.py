@@ -3,18 +3,65 @@ import structlog
 from mistralai import Mistral, models
 from .settings import settings
 
+agent_handle_to_id = {
+    "default": "ag:8e2706f0:20250918:slack-agent:00879c2a",
+    "tldr": "ag:8e2706f0:20250918:tldr:748a780f",
+    "doc": "ag:8e2706f0:20250918:doc:cb2937fb",
+}
+
 
 class MistralAgent:
     def __init__(self) -> None:
         self.client: Mistral = Mistral(api_key=settings.mistral_api_key)
-        self.agent_id: str = "ag:8e2706f0:20250918:slack-agent:00879c2a"
+        self.agent_id: str = agent_handle_to_id["default"]
         self.system_prompt: str = settings.agent_system_prompt
         self.logger: structlog.BoundLogger = structlog.get_logger("slack_agents.agent")
         self.conversation_id: str | None = None
 
+    def parse_agent_mention(self, text: str) -> tuple[str, str]:
+        """Parse text for +agent_id mentions and return (cleaned_text, agent_id)"""
+        import re
+
+        # Look for +agent_id pattern
+        pattern = r"\+(\w+)"
+        match = re.search(pattern, text)
+
+        if match:
+            agent_handle = match.group(1).lower()
+            if agent_handle in agent_handle_to_id:
+                # Remove the +agent_id from text
+                cleaned_text = re.sub(pattern, "", text).strip()
+                agent_id = agent_handle_to_id[agent_handle]
+                self.logger.info("agent selected", handle=agent_handle, agent_id=agent_id)
+                return cleaned_text, agent_id
+            else:
+                self.logger.warning(
+                    "unknown agent handle",
+                    handle=agent_handle,
+                    available=list(agent_handle_to_id.keys()),
+                )
+
+        # Default agent
+        return text, agent_handle_to_id["default"]
+
     async def reply(self, user_text: str) -> str:
+        # Parse for agent selection
+        cleaned_text, selected_agent_id = self.parse_agent_mention(user_text)
+
+        # Check if agent changed
+        if selected_agent_id != self.agent_id:
+            self.logger.info(
+                "switching agent", old_agent=self.agent_id, new_agent=selected_agent_id
+            )
+            self.agent_id = selected_agent_id
+            # Reset conversation when switching agents
+            self.conversation_id = None
+
         self.logger.info(
-            "agent.reply", text_len=len(user_text), has_conversation=bool(self.conversation_id)
+            "agent.reply",
+            text_len=len(cleaned_text),
+            has_conversation=bool(self.conversation_id),
+            agent_id=self.agent_id,
         )
 
         try:
@@ -23,7 +70,7 @@ class MistralAgent:
                 self.logger.info("starting new conversation", agent_id=self.agent_id)
                 response = self.client.beta.conversations.start(
                     agent_id=self.agent_id,
-                    inputs=user_text,
+                    inputs=cleaned_text,
                 )
                 self.conversation_id = response.conversation_id
                 self.logger.info("conversation started", conversation_id=self.conversation_id)
@@ -32,7 +79,7 @@ class MistralAgent:
                 self.logger.info("continuing conversation", conversation_id=self.conversation_id)
                 response = self.client.beta.conversations.append(
                     conversation_id=self.conversation_id,
-                    inputs=user_text,
+                    inputs=cleaned_text,
                 )
 
             self.logger.debug(
@@ -73,10 +120,34 @@ class MistralAgent:
         return ""
 
     async def reply_with_history(self, dialog: list[models.MessagesTypedDict]) -> str:
+        # Check the last user message for agent selection
+        last_user_msg = None
+        for msg in reversed(dialog):
+            if msg["role"] == "user":
+                last_user_msg = str(msg["content"])
+                break
+
+        if last_user_msg:
+            cleaned_text, selected_agent_id = self.parse_agent_mention(last_user_msg)
+            # Check if agent changed
+            if selected_agent_id != self.agent_id:
+                self.logger.info(
+                    "switching agent in history",
+                    old_agent=self.agent_id,
+                    new_agent=selected_agent_id,
+                )
+                self.agent_id = selected_agent_id
+                # Reset conversation when switching agents
+                self.conversation_id = None
+                # Update the last message with cleaned text
+                if dialog:
+                    dialog[-1]["content"] = cleaned_text
+
         self.logger.info(
             "agent.reply_with_history",
             dialog_length=len(dialog),
             has_conversation=bool(self.conversation_id),
+            agent_id=self.agent_id,
         )
 
         # Convert dialog to conversation format for agent API
