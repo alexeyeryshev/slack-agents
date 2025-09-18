@@ -1,5 +1,6 @@
 from collections.abc import Awaitable, Mapping
 from typing import Callable, cast
+import structlog
 
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.fastapi.async_handler import AsyncSlackRequestHandler
@@ -12,6 +13,8 @@ from .agent import agent
 app = AsyncApp(signing_secret=settings.slack_signing_secret, token=settings.slack_bot_token)
 router = APIRouter()
 handler = AsyncSlackRequestHandler(app)
+active_threads: set[str] = set()
+logger: structlog.BoundLogger = structlog.get_logger("slack_agents.slack")
 
 
 @app.event("app_mention")
@@ -21,9 +24,39 @@ async def handle_app_mention(
     slack_event = cast(Mapping[str, object], body.get("event", {}))
     thread_ts: str | None = cast(str | None, slack_event.get("thread_ts") or slack_event.get("ts"))
     text: str = cast(str, slack_event.get("text", ""))
+    logger.info("app_mention received", thread_ts=thread_ts, text_len=len(text))
     parts = text.split(" ", 1)
     user_text: str = parts[1] if len(parts) > 1 else ""
     reply_text: str = await agent.reply(user_text)
+    await say(text=reply_text or "", thread_ts=thread_ts)
+    if thread_ts:
+        active_threads.add(thread_ts)
+        logger.info("thread registered", thread_ts=thread_ts, threads_count=len(active_threads))
+
+
+@app.event("message")
+async def handle_thread_message(
+    body: Mapping[str, object], say: Callable[..., Awaitable[None]]
+) -> None:
+    slack_event = cast(Mapping[str, object], body.get("event", {}))
+    subtype = cast(str | None, slack_event.get("subtype"))
+    if subtype:
+        logger.debug("message ignored due to subtype", subtype=subtype)
+        return
+    thread_ts = cast(str | None, slack_event.get("thread_ts"))
+    if not thread_ts or thread_ts not in active_threads:
+        logger.debug("message ignored; not in active thread", thread_ts=thread_ts)
+        return
+    user_id = cast(str | None, slack_event.get("user"))
+    if not user_id:
+        logger.debug("message ignored; missing user", thread_ts=thread_ts)
+        return
+    text = cast(str, slack_event.get("text", ""))
+    if not text.strip():
+        logger.debug("message ignored; empty text", thread_ts=thread_ts)
+        return
+    logger.info("message in tracked thread", thread_ts=thread_ts, text=text)
+    reply_text: str = await agent.reply(text)
     await say(text=reply_text or "", thread_ts=thread_ts)
 
 
